@@ -727,8 +727,9 @@ func sail_force_local(vrel: Vector3, n: Vector3, area: float) -> Vector3:
 	return (lift_dir * cl + wv * cd) * (0.5 * air_density * area * speed * speed)
 
 ## Brace angle that maximises forward thrust for the current wind (used by the autopilot).
-func best_brace(max_deg := 72.0) -> float:
-	var wv := WindField.sample(global_position + Vector3(0.0, 12.0, 0.0)) # same gusty field the cloth sees
+## `mean = true` uses the MEAN wind (no gusts, no shear noise): what a crew trims to, see PinnaceRig brace control.
+func best_brace(max_deg := 72.0, mean := false) -> float:
+	var wv := WindField.mean_dir() * WindField.mean_speed() if mean else WindField.sample(global_position + Vector3(0.0, 12.0, 0.0)) # same gusty field the cloth sees
 	var vrel_w := Vector3(wv.x, 0.0, wv.z) - Vector3(linear_velocity.x, 0.0, linear_velocity.z)
 	var vrel := global_transform.basis.inverse() * vrel_w
 	vrel.y = 0.0

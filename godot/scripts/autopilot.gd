@@ -197,6 +197,8 @@ func _process(_delta: float) -> void:
 	# Point of sail -> speed (slow into the wind, fast on a reach/run), more wind = faster.
 	var heading_vs_wind := acos(clampf(fwd.dot(upwind), -1.0, 1.0))
 	var eff := smoothstep(0.55, 2.2, heading_vs_wind)
-	if _ship.has_method("best_brace") and not _ship.legacy_motion:
+	# The yard brace belongs to the rig now (PinnaceRig: mean-wind optimum, dead band, slow ramp, crew or automatic hauling); only when
+	# there is no rig does the autopilot still trim directly.
+	if _ship.has_method("best_brace") and not _ship.legacy_motion and (get_tree().get_first_node_in_group("sail_rig") == null or "--legacy-brace" in OS.get_cmdline_user_args()):
 		_ship.brace_cmd = 0.0 if _becalmed else _ship.best_brace()
 	_ship.speed_scale = clampf(lerpf(0.7, 1.1, eff) * (0.7 + 0.5 * WorldState.wind_strength), 0.4, 1.3)

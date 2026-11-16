@@ -11,7 +11,15 @@ extends Node
 @export var furl_speed := 0.07 ## 1/s
 @export var furl_grace_s := 20.0 ## storm fallback: a sail nobody asked to furl is furled automatically this long after the storm crosses furl_storm
 
+@export var brace_deadband_deg := 9.0 ## the optimum must be this far from the current target ...
+@export var brace_sustain_s := 12.0 ## ... for this long before the yards are trimmed again (gusts and waves are filtered out)
+@export var brace_rate_deg_s := 3.0 ## hauling speed of the braces
+@export var brace_grace_s := 20.0 ## a needed trim nobody claims (request_brace) is hauled automatically after this long, at 2/3 of the rate
+
 signal furl_changed(idx: int, value: float)
+## The yards need a new trim: `target` (rad, same sign convention as Ship.brace) for `mast` (0 foremast, 1 main, 2 mizzen). The crew
+## answers with request_brace() and then haul_brace() while somebody pulls; masts share ONE brace angle (the physics has one).
+signal brace_needed(mast: int, target: float)
 @export var sail_density := 0.45 ## kg/m2 (canvas)
 
 var _sails: Array[SailCloth] = []
@@ -36,6 +44,17 @@ var _storm_since := -1.0                ## time storm went above furl_storm (-1 
 var _time := 0.0
 var _furl_log := false
 var _mast_zs := PackedFloat32Array()
+var _brace_opt := 0.0        ## filtered optimum for the MEAN wind (rad)
+var _brace_target := 0.0     ## the trim being worked towards (rad)
+var _brace_cmd := 0.0        ## what the rig commands to the ship (rad), ramped
+var _brace_dev_t := 0.0      ## how long the optimum has been outside the dead band
+var _brace_pending := false
+var _brace_pending_since := 0.0
+var _brace_claimed := false  ## the crew answered the call
+var _haul_until := -1.0      ## someone is hauling until this time
+var _brace_log := false
+var _legacy_brace := false
+var _brace_log_t := 0.0
 var _hull_ready := false
 var _no_collide := false
 var _collide_log := false
@@ -50,6 +69,8 @@ func _ready() -> void:
 	add_to_group("rebase")
 	add_to_group("sail_rig")
 	_ship = get_node(ship_path)
+	_brace_log = "--brace-log" in OS.get_cmdline_user_args()
+	_legacy_brace = "--legacy-brace" in OS.get_cmdline_user_args() # rollback: the autopilot trims directly on the instantaneous wind
 	_pivot = get_node(pivot_path)
 	get_node(loader_path).ship_ready.connect(_on_ship_ready)
 	for a in OS.get_cmdline_user_args():
@@ -404,6 +425,86 @@ func _update_colliders(br: float) -> void:
 		ClothSolver.hull_inv = gt.affine_inverse()
 		ClothSolver.hull_on = true
 
+## --- Brace control -------------------------------------------------------------------------------------------------------------------
+## Crew API (mirrors request_furl): when brace_needed fires, a crew member calls request_brace(mast, angle) to claim the job and
+## haul_brace(mast, true) every frame while pulling; the trim then advances at brace_rate_deg_s only while somebody hauls. Nobody
+## answering within brace_grace_s: the trim is hauled automatically at 2/3 of the rate (like the storm auto-furl).
+func request_brace(mast: int, angle: float) -> void:
+	if mast < 0 or mast >= maxi(_mast_zs.size(), 1):
+		push_warning("[rig] request_brace: invalid mast %d (masts=%d)" % [mast, _mast_zs.size()])
+		return
+	_brace_target = clampf(angle, deg_to_rad(-75.0), deg_to_rad(75.0))
+	_brace_pending = absf(_brace_target - _brace_cmd) > deg_to_rad(0.5)
+	_brace_pending_since = _time
+	_brace_claimed = true
+	print("[rig] brace_request mast=", mast, " target_deg=", snappedf(rad_to_deg(_brace_target), 0.1), " brace_source=crew")
+
+## The crew member is hauling the braces of `mast` right now (call every frame while pulling; hauling=false stops it).
+func haul_brace(mast: int, hauling: bool) -> void:
+	if mast < 0 or mast >= maxi(_mast_zs.size(), 1):
+		return
+	_haul_until = _time + 0.4 if hauling else -1.0
+
+func mast_count() -> int:
+	return _mast_zs.size()
+
+## {optimum, target, command, pending, claimed, hauling} in degrees (for crew logic and logs).
+func brace_state() -> Dictionary:
+	return {"optimum_deg": rad_to_deg(_brace_opt), "target_deg": rad_to_deg(_brace_target), "command_deg": rad_to_deg(_brace_cmd), "pending": _brace_pending, "claimed": _brace_claimed, "hauling": _time < _haul_until}
+
+func _update_brace(delta: float) -> void:
+	if _legacy_brace or not _ship.has_method("best_brace") or _ship.get("legacy_motion") == true:
+		return
+	var opt: float = _ship.best_brace(72.0, true)
+	if WindField.mean_speed() < 1.5:
+		opt = 0.0 # becalmed: square
+	if _time < 8.0:
+		# settled start: no one is on deck yet to trim; take the optimum straight away
+		_brace_opt = opt
+		_brace_target = opt
+		_brace_cmd = opt
+		_ship.brace_cmd = opt
+		return
+	_brace_opt = lerpf(_brace_opt, opt, 1.0 - exp(-delta / 6.0))
+	var dead := deg_to_rad(brace_deadband_deg)
+	# Dead band: the optimum must stay away from the target for brace_sustain_s before anyone is called (also while a trim is
+	# under way: if the wind kept shifting the target is corrected, like a mate calling "a little more").
+	if absf(_brace_opt - _brace_target) > dead:
+		_brace_dev_t += delta
+		if _brace_dev_t >= brace_sustain_s:
+			var was_pending := _brace_pending
+			_brace_target = _brace_opt
+			_brace_pending = true
+			if not was_pending: # a correction of a trim already under way keeps the crew (and the grace clock) it has
+				_brace_pending_since = _time
+				_brace_claimed = false
+			_brace_dev_t = 0.0
+			for m in maxi(_mast_zs.size(), 1):
+				brace_needed.emit(m, _brace_target)
+			if _brace_log:
+				print("[brace] needed target_deg=", snappedf(rad_to_deg(_brace_target), 0.1), " t=", int(_time))
+	else:
+		_brace_dev_t = maxf(_brace_dev_t - delta, 0.0)
+	if _brace_pending:
+		var rate := 0.0
+		if _time < _haul_until:
+			rate = deg_to_rad(brace_rate_deg_s) # the crew is pulling
+		elif not _brace_claimed and _time - _brace_pending_since >= brace_grace_s:
+			rate = deg_to_rad(brace_rate_deg_s) * 0.667 # nobody came: automatic, slower
+		elif _brace_claimed and _time - maxf(_haul_until, _brace_pending_since) >= brace_grace_s * 1.5:
+			_brace_claimed = false # the crew gave up: fall back to automatic
+		_brace_cmd = move_toward(_brace_cmd, _brace_target, rate * delta)
+		if absf(_brace_cmd - _brace_target) < 1.0e-4:
+			_brace_pending = false
+			if _brace_log:
+				print("[brace] done target_deg=", snappedf(rad_to_deg(_brace_target), 0.1), " t=", int(_time))
+	_ship.brace_cmd = _brace_cmd
+	if _brace_log:
+		_brace_log_t += delta
+		if _brace_log_t >= 10.0:
+			_brace_log_t = 0.0
+			print("[brace] t=", int(_time), " cmd=", snappedf(rad_to_deg(_brace_cmd), 0.1), " target=", snappedf(rad_to_deg(_brace_target), 0.1), " opt=", snappedf(rad_to_deg(_brace_opt), 0.1), " ship=", snappedf(rad_to_deg(float(_ship.get("brace"))), 0.1), " pending=", _brace_pending)
+
 func _has_down(model: Node, nm: String) -> bool:
 	return model.find_child(nm + "_down", true, false) != null or model.find_child(nm.replace("geo_", "geo_") + "_down", true, false) != null
 
@@ -583,6 +684,7 @@ func _process(delta: float) -> void:
 		print(row)
 	if "sail_power" in _ship:
 		_ship.sail_power = 1.0 - 0.75 * _furl # storm canvas: furled sails keep a little drive
+	_update_brace(delta)
 	# Yard bracing (physical ship): the yard bones are rotated about the mast; the cloth pins follow (sail_cloth.gd).
 	var br: float = _ship.get("brace") if _ship.get("brace") != null else 0.0
 	if _skel != null and absf(br - _last_brace) > 0.003:
