@@ -32,6 +32,10 @@ func _ready() -> void:
 		queue_free()
 		return
 	_log = "--birds-log" in args
+	if "--audio-bird-probe" in args:
+		var pr := Node.new()
+		pr.set_script(load("res://scripts/audio_bird_probe.gd"))
+		add_child(pr)
 	_ship = get_node(ship_path)
 	add_to_group("rebase")
 	add_to_group("ambient_system")
@@ -82,6 +86,7 @@ func _make_mm(mesh: Mesh, mat: Material, n: int) -> MultiMesh:
 	inst.multimesh = mm
 	inst.material_override = mat
 	inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	inst.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF # transforms are set every rendered frame, not in the physics step
 	add_child(inst)
 	return mm
 
@@ -212,9 +217,15 @@ func _process(delta: float) -> void:
 		b["v"] = nv
 		p += nv * delta
 		b["p"] = p
+		var an_live: Node3D = b.get("audio")
+		if an_live != null:
+			an_live.global_position = p
 		if st == State.LEAVING and dist > FAR:
 			b["state"] = State.AWAY
 			_hide(i)
+			var an_gone: Node3D = b.get("audio")
+			if an_gone != null:
+				an_gone.global_position = Vector3(0.0, -1000.0, 0.0)
 			continue
 		var fwd := nv.normalized()
 		var bank: float = b["bank"]
@@ -248,10 +259,39 @@ func _launch_arrival(b: Dictionary, sp: Vector3) -> void:
 	b["state"] = State.ACTIVE
 	b["bank"] = 0.0
 
+## Audio hook (sky-track's Audio): a light Node3D that follows bird `i` (or, with i < 0, a random bird that is flying around the ship now), so a
+## gull call can come from the bird itself with 3D attenuation. The node is created once per bird and kept (the caller must not free it);
+## while the bird is away it sits far below the sea. Returns null when no bird is available.
+func audio_bird_node(i: int = -1) -> Node3D:
+	var idx := i
+	if idx < 0 or idx >= _birds.size():
+		var live: Array[int] = []
+		for k in _birds.size():
+			if int((_birds[k] as Dictionary)["state"]) == State.ACTIVE:
+				live.append(k)
+		if live.is_empty():
+			return null
+		idx = live[randi() % live.size()]
+	var b: Dictionary = _birds[idx]
+	var an: Node3D = b.get("audio")
+	if an == null:
+		an = Node3D.new()
+		an.name = "audio_bird_%d" % idx
+		add_child(an)
+		an.global_position = b["p"] if int(b["state"]) != State.AWAY else Vector3(0.0, -1000.0, 0.0)
+		b["audio"] = an
+	return an
+
+func audio_bird_count() -> int:
+	return _birds.size()
+
 ## World rebase: keep the flock with the ship.
 func rebase(shift: Vector3) -> void:
 	for b in _birds:
 		b["p"] = (b["p"] as Vector3) - Vector3(shift.x, 0.0, shift.z)
+		var an: Node3D = b.get("audio")
+		if an != null and int(b["state"]) != State.AWAY:
+			an.global_position = b["p"]
 
 func ambient_pools() -> Dictionary:
 	return {"birds": _birds.size()}
