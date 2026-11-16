@@ -2,8 +2,15 @@ extends GutTest
 ## Spec ship-crew-job-sources (C3): storm all-hands (furl aloft, capped climbers), maneuver jobs, release.
 
 class FakeRig extends Node:
+	signal brace_needed(mast: int, target: float)
 	var furls: Array = []
 	var braces: Array = []
+	var hauls: Array = []
+	var pending := false
+	func haul_brace(mast: int, hauling: bool) -> void:
+		hauls.append([mast, hauling])
+	func brace_state() -> Dictionary:
+		return {"pending": pending, "target_deg": 20.0}
 	func sail_count() -> int:
 		return 4
 	func request_furl(idx: int, t: float) -> void:
@@ -130,7 +137,10 @@ func test_maneuver_posts_brace_jobs_and_clears_them() -> void:
 	assert_true(String(jobs[0].station_id).begins_with("brace_"), "at a brace pin")
 	assert_true(String(jobs[0].station_id).ends_with("_s"), "on the side of the new tack (side +1 = starboard pin)")
 	m._on_job_effect(jobs[0], null, &"brace")
-	assert_eq(rig.braces.size(), 1, "the brace goes through the rig")
+	assert_eq(rig.braces.size(), 0, "nothing is pending in the rig: a tack alone does not move the yards")
+	rig.pending = true
+	m._on_job_effect(jobs[0], null, &"brace")
+	assert_eq(rig.braces.size(), 1, "with a pending brace the crew claims it through the rig")
 	world.inputs.set_value(&"maneuver", &"")
 	_tick(4)
 	assert_eq(_jobs("maneuver:").size(), 0, "cleared at maneuver_ended")
@@ -143,3 +153,54 @@ func test_maneuver_without_brace_stations_falls_back_to_reef_lines() -> void:
 	world.inputs.set_value(&"maneuver", &"jibe")
 	_tick(4)
 	assert_gte(_jobs("maneuver:").size(), 1)
+
+
+func test_brace_needed_posts_a_brace_job_on_the_tack_side_pin() -> void:
+	_world(false, true)
+	var m := CrewManeuverSource.new()
+	m.rig = rig
+	world.add_child(m)
+	rig.brace_needed.emit(1, deg_to_rad(25.0))
+	_tick(2)
+	var jobs := _jobs("brace:")
+	assert_gte(jobs.size(), 1, "the rig asked for a brace: a job appears")
+	assert_true(String(jobs[0].station_id).begins_with("brace_"))
+	assert_true(String(jobs[0].station_id).ends_with("_s"), "positive target: starboard pin")
+	rig.brace_needed.emit(1, deg_to_rad(25.0))
+	_tick(2)
+	assert_eq(_jobs("brace:").size(), jobs.size(), "no duplicate while the job is open")
+
+func test_negative_target_uses_the_port_pin() -> void:
+	_world(false, true)
+	var m := CrewManeuverSource.new()
+	m.rig = rig
+	world.add_child(m)
+	rig.brace_needed.emit(0, deg_to_rad(-30.0))
+	_tick(2)
+	assert_true(String(_jobs("brace:")[0].station_id).ends_with("_p"))
+
+func test_working_agent_hauls_every_frame_and_stops_when_done() -> void:
+	_world(false, true)
+	var m := CrewManeuverSource.new()
+	m.rig = rig
+	world.add_child(m)
+	var d := NpcCharacterDef.new()
+	d.agent_id = &"A"
+	var ag := NpcAgent.new()
+	ag.def = d
+	world.add_child(ag)
+	rig.brace_needed.emit(1, deg_to_rad(25.0))
+	for i in 400:
+		world.advance(0.05)
+		m._process(0.05) # the scene tree is not running frames in this test
+		if not rig.hauls.is_empty():
+			break
+	assert_false(rig.hauls.is_empty(), "while the agent works at the pin the rig is told someone is hauling")
+	assert_eq(rig.hauls[0][1], true)
+	var jobs := _jobs("brace:")
+	for j in jobs:
+		m._on_job_finished(j, ag, &"done")
+	var n := rig.hauls.size()
+	world.advance(0.5)
+	m._process(0.5)
+	assert_eq(rig.hauls.size(), n, "no hauling once the job is over")
