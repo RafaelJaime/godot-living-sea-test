@@ -1,5 +1,5 @@
 {
-  "dirs": ["res://tests/npc_life"],
+  "dirs": ["res://tests/npc_life", "res://tests/cloth"],
   "include_subdirs": true,
   "should_exit": true,
   "log_level": 1,

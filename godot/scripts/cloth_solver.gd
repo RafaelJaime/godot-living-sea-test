@@ -46,6 +46,7 @@ var pen_max := 0
 var friction := 0.3 ## tangential velocity removed per contact (0 = ice, 1 = glue)
 var min_quality := 0.0 ## floor for Quality.cloth_scale: sails need the full solve or they limit-cycle (visible as jumps) at 30 fps
 var max_extra_substeps := 2 ## strong wind adds up to this many substeps (> 14 and > 22 m/s)
+var max_substep_dt := 0.0 ## > 0: long frames get more substeps so each stays at most this long (s); the stiff XPBD solve blows up on 30-50 ms steps
 var sor := 1.0 ## successive over-relaxation factor of the Gauss-Seidel sweeps (faster tension propagation along the grid)
 var max_aero_accel := 1.0e9 ## cap on the aerodynamic acceleration of a particle (m/s2): keeps light flags numerically sane in storms
 var boost_iters := 0 ## extra iterations per wind step (> 14 m/s and > 22 m/s); the small, strongly loaded flags use it
@@ -88,6 +89,8 @@ var reset_provider := Callable() ## () -> PackedVector3Array: rest layout in wor
 var resets := 0
 var tag := ""
 var _bad := false
+var _last_good := PackedVector3Array() ## shape at the end of the last healthy step (what a reset falls back to)
+var _blend_left := 0.0 ## s left of the post-reset ease toward the rest layout
 var _prev_xf := Transform3D.IDENTITY
 var _xf_primed := false
 var max_stretch_last := 0.0
@@ -276,6 +279,7 @@ func set_capsules(a: PackedVector3Array, b: PackedVector3Array, r: PackedFloat32
 
 ## Never integrate more than this per frame, and treat anything longer as a real hitch (see _step). 30 fps (dev cap) is NOT a hitch.
 const HITCH_DT := 0.05
+const RESET_BLEND_S := 0.3 ## a reset eases to the rest layout over this long instead of snapping
 
 func rebase(shift: Vector3) -> void:
 	sync() # never mutate while the workers run
@@ -301,13 +305,32 @@ func _finish() -> void:
 	if _bad and reset_provider.is_valid():
 		var rest: PackedVector3Array = reset_provider.call()
 		if rest.size() == n:
-			pos = rest.duplicate()
-			prev = rest.duplicate()
+			# Safety net, not a snap: fall back to the last good shape (the blown-up state is never shown) and ease it to the rest layout.
+			var snap := _last_good.size() != n
+			pos = rest.duplicate() if snap else _last_good.duplicate()
+			for k in anchor_idx.size():
+				if anchor_alpha[k] <= 0.0: # hard pins stay glued to this frame's targets, not last frame's
+					pos[anchor_idx[k]] = anchor_t[k]
+			prev = pos.duplicate()
 			vel.fill(Vector3.ZERO)
 			resets += 1
+			_blend_left = 0.0 if snap else RESET_BLEND_S
 			print("[cloth] RESET ", tag, " #", resets, " t=", snappedf(WindField.time, 0.1), " stretch=", snappedf(max_stretch_last, 0.01), " |F|=", snappedf(aero_force.length(), 1.0), " gust=", snappedf(gust_seen, 0.01))
 			max_stretch = 0.0
 		_bad = false
+	elif _blend_left > 0.0 and reset_provider.is_valid():
+		var rest: PackedVector3Array = reset_provider.call()
+		if rest.size() == n:
+			var w := 1.0 if _blend_left <= _frame_dt else _frame_dt / _blend_left
+			for i in n:
+				if inv_mass[i] > 0.0:
+					pos[i] = pos[i].lerp(rest[i], w)
+					prev[i] = pos[i]
+					vel[i] = Vector3.ZERO
+		_blend_left = maxf(_blend_left - _frame_dt, 0.0)
+		_last_good = PackedVector3Array() # the blend is not a trustworthy shape to fall back to
+	else:
+		_last_good = pos.duplicate()
 	anchor_prev = anchor_t.duplicate()
 	_anchor_primed = true
 	if post_step.is_valid():
@@ -369,6 +392,8 @@ func _step(delta_raw: float) -> void:
 	var ws := WindField.mean_speed()
 	var nsub := maxi(1, roundi(float(substeps + mini((1 if ws > 14.0 else 0) + (1 if ws > 22.0 else 0), max_extra_substeps)) * maxf(Quality.cloth_scale, min_quality)))
 	var niter := maxi(3, roundi(float(iterations + boost_iters * ((1 if ws > 14.0 else 0) + (1 if ws > 22.0 else 0))) * maxf(Quality.cloth_scale, min_quality)))
+	if max_substep_dt > 0.0:
+		nsub = maxi(nsub, ceili(delta / max_substep_dt - 1.0e-4))
 	var h := delta / float(nsub)
 	var inv_h := 1.0 / h
 	var inv_h2 := inv_h * inv_h

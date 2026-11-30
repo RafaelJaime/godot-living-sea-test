@@ -41,6 +41,20 @@ var gust := 1.0
 var state := "slack"
 var _dbuf := PackedFloat32Array()
 
+## Solver parameters shared by every sail (also what the high-wind regression test simulates).
+static func configure_solver(c: ClothSolver, p_density: float) -> void:
+	c.density = p_density
+	c.cN = 1.2
+	c.cT = 0.05
+	c.substeps = 2
+	c.iterations = 10
+	c.use_bending = false
+	c.max_extra_substeps = 0
+	c.min_quality = 1.0 # dev's half-rate solve limit-cycles the sails at 30 fps
+	c.flutter = 0.35
+	c.max_aero_accel = 200.0 # m/s2 per particle: a gust cannot rip the light canvas past what the constraints can hold (flags: 160)
+	c.max_substep_dt = 0.0125 # slow frames (30-50 ms) get 3-4 substeps; the 2-substep solve is only stable up to ~25 ms
+
 ## Builds the cloth. `shader` is sail_cloth.gdshader; `mast_zs` are the ship-space z of the three masts.
 func setup(p_mi: MeshInstance3D, shader: Shader, p_pivot: Node3D, mast_zs: PackedFloat32Array, density: float, p_mast_pos: Vector3) -> bool:
 	mi = p_mi
@@ -147,16 +161,8 @@ func setup(p_mi: MeshInstance3D, shader: Shader, p_pivot: Node3D, mast_zs: Packe
 	for p in rest_local:
 		rest_w.append(gt * p)
 	cloth = ClothSolver.new()
-	cloth.density = density
+	configure_solver(cloth, density)
 	cloth.tag = sail_name
-	cloth.cN = 1.2
-	cloth.cT = 0.05
-	cloth.substeps = 2
-	cloth.iterations = 10
-	cloth.use_bending = false
-	cloth.max_extra_substeps = 0
-	cloth.min_quality = 1.0 # dev's half-rate solve limit-cycles the sails at 30 fps
-	cloth.flutter = 0.35
 	cloth.build(COLS, ROWS, rest_w)
 	area = cloth.area
 	for i in COLS: # head on the yard
